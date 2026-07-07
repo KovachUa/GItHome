@@ -1,0 +1,84 @@
+version: '3.8'
+
+networks:
+  githome_net:
+    driver: bridge
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: githome_db
+    environment:
+      POSTGRES_DB: ${DB_NAME:-githome}
+      POSTGRES_USER: ${DB_USER:-githome_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - githome_db_data:/var/lib/postgresql/data
+    networks:
+      - githome_net
+    expose:
+      - "5432" # Доступний тільки для бекенду всередині мережі
+    restart: always
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: githome_backend
+    environment:
+      DATABASE_URL: postgres://${DB_USER:-githome_user}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-githome}
+      REPO_STORE_PATH: ${REPO_STORE_PATH:-/data/repos}
+      SSH_HOST_KEY_PATH: ${SSH_HOST_KEY_PATH:-/etc/ssh/keys/id_ed25519}
+      SESSION_SECRET: ${SESSION_SECRET}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./repos_decrypted:/data/repos
+      - githome_ssh_keys:/etc/ssh/keys
+    networks:
+      - githome_net
+    ports:
+      - "127.0.0.1:2222:2222" # SSH для Git CLI доступний тільки локально
+    expose:
+      - "8080" # HTTP API доступний тільки фронтенду
+    depends_on:
+      - postgres
+    restart: always
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: githome_frontend
+    ports:
+      - "127.0.0.1:3000:80" # Web UI доступний тільки локально
+      - "127.0.0.1:3443:443" # Web UI HTTPS доступний локально
+    volumes:
+      - ./nginx_ssl:/etc/nginx/ssl:ro
+    networks:
+      - githome_net
+    depends_on:
+      - backend
+    restart: always
+
+  qa-tester:
+    build: ./qa-tester
+    container_name: githome_qa_tester
+    networks:
+      - githome_net
+    depends_on:
+      - backend
+    profiles: ["test"]
+
+  pentester:
+    build: ./pentester
+    container_name: githome_pentester
+    networks:
+      - githome_net
+    depends_on:
+      - backend
+    profiles: ["pentest"]
+
+volumes:
+  githome_db_data:
+  githome_repos:
+  githome_ssh_keys:

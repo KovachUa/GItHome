@@ -1,0 +1,23 @@
+# Ігноруємо залежності та локальні збірки Node.js
+node_modules/
+dist/
+dist-ssr/
+
+# Логи та тимчасові файли
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.eslintcache
+
+# Середовища та локальні конфіги
+.env
+.env.*
+
+# Файли Docker та документація
+Dockerfile
+*.md
+
+# Тимчасові файли редакторів
+.vscode/
+.idea/
+*.swp

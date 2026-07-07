@@ -1,0 +1,26 @@
+# Гіт та конфігурації
+.git
+.gitignore
+
+# Загальні ігнорування
+.env
+.env.*
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.log
+docker-compose.yml
+
+# Ігнорування для Backend (Rust)
+backend/target/
+backend/**/*.rs.bk
+
+# Ігнорування для Frontend (Node.js/Vite)
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/.eslintcache
+
+# Документація
+*.md
