@@ -50,8 +50,8 @@ services:
       dockerfile: Dockerfile
     container_name: githome_frontend
     ports:
-      - "127.0.0.1:3000:80" # Web UI доступний тільки локально
-      - "127.0.0.1:3443:443" # Web UI HTTPS доступний локально
+      - "3000:80" # Web UI доступний звідусіль
+      - "3443:443" # Web UI HTTPS доступний звідусіль
     volumes:
       - ./nginx_ssl:/etc/nginx/ssl:ro
     networks:
@@ -60,23 +60,7 @@ services:
       - backend
     restart: always
 
-  qa-tester:
-    build: ./qa-tester
-    container_name: githome_qa_tester
-    networks:
-      - githome_net
-    depends_on:
-      - backend
-    profiles: ["test"]
-
-  pentester:
-    build: ./pentester
-    container_name: githome_pentester
-    networks:
-      - githome_net
-    depends_on:
-      - backend
-    profiles: ["pentest"]
+  
 
 volumes:
   githome_db_data:
