@@ -96,8 +96,14 @@ pub async fn create_repo(
 
     // 4. Initialize or Mirror
     if let Some(url) = &payload.mirror_url {
-        if !url.starts_with("http://") && !url.starts_with("https://") && !url.starts_with("git://") {
+        let lower_url = url.to_lowercase();
+        if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") && !lower_url.starts_with("git://") {
             return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid mirror URL. Must start with http://, https://, or git://" }))));
+        }
+
+        if lower_url.contains("localhost") || lower_url.contains("127.0.0.1") || lower_url.contains("[::1]") 
+            || lower_url.contains("@") || lower_url.contains("10.") || lower_url.contains("192.168.") {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "SSRF prevented: invalid internal URL" }))));
         }
 
         let init_output = Command::new("git")
@@ -302,6 +308,35 @@ pub async fn verify_repo_access(
     }
 
     Ok((owner_username, name))
+}
+
+pub async fn verify_repo_write_access(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    user_id: Uuid,
+) -> Result<(String, String), (StatusCode, Json<serde_json::Value>)> {
+    let row = sqlx::query(
+        "SELECT r.name, u.username as owner_username, r.owner_id 
+         FROM repositories r 
+         JOIN users u ON r.owner_id = u.id 
+         WHERE r.id = $1 AND r.deleted_at IS NULL"
+    )
+    .bind(repo_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "DB error" }))))?;
+
+    let row = match row {
+        Some(r) => r,
+        None => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Repository not found" })))),
+    };
+
+    let owner_id: Uuid = row.get("owner_id");
+    if owner_id != user_id {
+        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Write access denied" }))));
+    }
+
+    Ok((row.get("owner_username"), row.get("name")))
 }
 
 
@@ -586,6 +621,7 @@ pub async fn update_repo_file(
     }
 
     if payload.path.contains("..") || payload.path.starts_with('/') {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid file path (path traversal prevented)" }))));
     }
 
@@ -593,6 +629,14 @@ pub async fn update_repo_file(
     let file_path = Path::new(&tmp_dir).join(&payload.path);
     if let Some(parent) = file_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        if let Ok(canonical_parent) = parent.canonicalize() {
+            if let Ok(canonical_tmp) = Path::new(&tmp_dir).canonicalize() {
+                if !canonical_parent.starts_with(&canonical_tmp) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Symlink traversal detected" }))));
+                }
+            }
+        }
     }
     
     if let Err(e) = std::fs::write(&file_path, &payload.content) {
@@ -937,7 +981,7 @@ pub async fn create_branch(
         (status, Json(serde_json::json!({ "error": "Unauthorized" })))
     })?;
 
-    let (owner_username, repo_name) = verify_repo_access(&state.db, id, Some(&user)).await?;
+    let (owner_username, repo_name) = verify_repo_write_access(&state.db, id, user.user_id).await?;
 
     let repo_dir = format!("/data/repos/{}/{}.git", owner_username, repo_name);
     
@@ -969,7 +1013,7 @@ pub async fn delete_branch(
         (status, Json(serde_json::json!({ "error": "Unauthorized" })))
     })?;
 
-    let (owner_username, repo_name) = verify_repo_access(&state.db, id, Some(&user)).await?;
+    let (owner_username, repo_name) = verify_repo_write_access(&state.db, id, user.user_id).await?;
 
     let repo_dir = format!("/data/repos/{}/{}.git", owner_username, repo_name);
 
@@ -1063,6 +1107,10 @@ pub async fn update_repo(
         let old_name: String = repo.get("name");
         let new_name = payload.name.unwrap_or(old_name.clone());
 
+        if new_name.len() < 1 || new_name.len() > 100 || !new_name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid repository name" }))));
+        }
+
         sqlx::query(
             "UPDATE repositories SET name = $1, description = COALESCE($2, description), is_private = COALESCE($3, is_private) WHERE id = $4"
         )
@@ -1097,7 +1145,7 @@ pub async fn fork_repo(
     let user = get_auth_user(&headers, &state.db).await.map_err(|status| (status, Json(serde_json::json!({ "error": "Unauthorized" }))))?;
 
     let original = sqlx::query("
-        SELECT r.name, r.description, r.is_private, r.is_mirror, u.username as owner_username
+        SELECT r.name, r.description, r.is_private, r.is_mirror, r.owner_id, u.username as owner_username
         FROM repositories r
         JOIN users u ON r.owner_id = u.id
         WHERE r.id = $1 AND r.deleted_at IS NULL
@@ -1109,6 +1157,12 @@ pub async fn fork_repo(
 
     let original = original.ok_or((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Repo not found" }))))?;
     
+    let is_private: bool = original.get("is_private");
+    let owner_id: Uuid = original.get("owner_id");
+    if is_private && owner_id != user.user_id {
+        return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Repo not found" }))));
+    }
+
     let orig_name: String = original.get("name");
     let orig_owner: String = original.get("owner_username");
     
@@ -1167,6 +1221,8 @@ pub async fn watch_repo(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let user = get_auth_user(&headers, &state.db).await.map_err(|status| (status, Json(serde_json::json!({ "error": "Unauthorized" }))))?;
     
+    verify_repo_access(&state.db, id, Some(&user)).await?;
+
     sqlx::query("INSERT INTO repository_watches (user_id, repository_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
         .bind(user.user_id).bind(id).execute(&state.db).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "DB error" }))))?;
         
@@ -1180,6 +1236,8 @@ pub async fn unwatch_repo(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let user = get_auth_user(&headers, &state.db).await.map_err(|status| (status, Json(serde_json::json!({ "error": "Unauthorized" }))))?;
     
+    verify_repo_access(&state.db, id, Some(&user)).await?;
+
     sqlx::query("DELETE FROM repository_watches WHERE user_id = $1 AND repository_id = $2")
         .bind(user.user_id).bind(id).execute(&state.db).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "DB error" }))))?;
         
@@ -1363,7 +1421,7 @@ pub async fn merge_pull_request(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let user = get_auth_user(&headers, &state.db).await.map_err(|status| (status, Json(serde_json::json!({ "error": "Unauthorized" }))))?;
     
-    let (owner_username, repo_name) = verify_repo_access(&state.db, id, Some(&user)).await?;
+    let (owner_username, repo_name) = verify_repo_write_access(&state.db, id, user.user_id).await?;
 
     let pr = sqlx::query("SELECT base_branch, head_branch, status FROM pull_requests WHERE repository_id = $1 AND id = $2")
         .bind(id)

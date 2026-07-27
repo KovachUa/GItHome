@@ -17,13 +17,14 @@ services:
     networks:
       - githome_net
     expose:
-      - "5432" # Доступний тільки для бекенду всередині мережі
+      - "5432"
     restart: always
 
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: githome-backend:latest  # <--- ДОДАНО ДЛЯ ПАРСЕРА
     container_name: githome_backend
     environment:
       DATABASE_URL: postgres://${DB_USER:-githome_user}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-githome}
@@ -32,14 +33,14 @@ services:
       SESSION_SECRET: ${SESSION_SECRET}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
-      - ./repos_decrypted:/data/repos
+      - githome_repos:/data/repos  # <--- ВИПРАВЛЕНО (замість ./repos_decrypted)
       - githome_ssh_keys:/etc/ssh/keys
     networks:
       - githome_net
     ports:
-      - "127.0.0.1:2222:2222" # SSH для Git CLI доступний тільки локально
+      - "127.0.0.1:2222:2222"
     expose:
-      - "8080" # HTTP API доступний тільки фронтенду
+      - "8080"
     depends_on:
       - postgres
     restart: always
@@ -48,19 +49,18 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+    image: githome-frontend:latest # <--- ДОДАНО ДЛЯ ПАРСЕРА
     container_name: githome_frontend
     ports:
-      - "3000:80" # Web UI доступний звідусіль
-      - "3443:443" # Web UI HTTPS доступний звідусіль
-    volumes:
-      - ./nginx_ssl:/etc/nginx/ssl:ro
+      - "3000:80"
+      - "3443:443"
+    # volumes:
+    #   - ./nginx_ssl:/etc/nginx/ssl:ro  <--- ВИДАЛЕНО
     networks:
       - githome_net
     depends_on:
       - backend
     restart: always
-
-  
 
 volumes:
   githome_db_data:

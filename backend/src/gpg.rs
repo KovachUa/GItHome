@@ -7,8 +7,6 @@ use uuid::Uuid;
 /// Returns the fingerprint in uppercase.
 pub async fn extract_gpg_fingerprint(public_key: &str) -> Result<String, String> {
     let normalized_key = normalize_public_key(public_key);
-    println!("DEBUG: extract_gpg_fingerprint called with key len: {}", normalized_key.len());
-    println!("DEBUG: key starts with: {:?}", &normalized_key[..std::cmp::min(100, normalized_key.len())]);
     
     let uuid = Uuid::new_v4();
     let temp_dir = std::env::temp_dir().join(format!("githome_gpg_{}", uuid));
@@ -79,8 +77,6 @@ pub async fn verify_gpg_signature(
     expected_challenge: &str,
 ) -> Result<String, String> {
     let normalized_key = normalize_public_key(public_key);
-    println!("DEBUG: verify_gpg_signature called with signature len: {}", signature_or_message.len());
-    println!("DEBUG: signature content:\n{:?}", signature_or_message);
     
     let uuid = Uuid::new_v4();
     let temp_dir = std::env::temp_dir().join(format!("githome_verify_{}", uuid));

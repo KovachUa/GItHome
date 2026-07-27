@@ -166,7 +166,17 @@ pub async fn get_challenge(
 
     let row = match row {
         Some(r) => r,
-        None => return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "User not found" })))),
+        None => {
+            // Anti-enumeration: return fake challenge
+            return Ok((
+                StatusCode::OK,
+                Json(ChallengeResponse {
+                    challenge_id: Uuid::new_v4().to_string(),
+                    challenge_text: format!("GItHome Challenge: {}", Uuid::new_v4()),
+                    gpg_fingerprint: "0000000000000000000000000000000000000000".to_string(),
+                }),
+            ));
+        }
     };
 
     let gpg_fingerprint: String = row.get("gpg_fingerprint");
@@ -179,6 +189,8 @@ pub async fn get_challenge(
     // 3. Store in AppState
     {
         let mut challenges = state.active_challenges.lock().unwrap();
+        let now = Utc::now();
+        challenges.retain(|_, v| v.expires_at > now);
         challenges.insert(
             challenge_id.clone(),
             ChallengeInfo {
@@ -252,9 +264,9 @@ pub async fn login(
             (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "Signature verification failed" })))
         })?;
 
-    // 4. Ensure verified text contains the challenge value
-    if !verified_text.contains(&challenge.challenge_value) {
-        return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "Signature payload does not match the generated challenge" }))));
+    // 4. Ensure verified text exactly matches the challenge value
+    if verified_text.trim() != challenge.challenge_value.trim() {
+        return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "Signature payload does not exactly match the generated challenge" }))));
     }
 
     // 5. Generate session token
