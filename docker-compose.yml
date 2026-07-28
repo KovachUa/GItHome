@@ -53,7 +53,6 @@ services:
     container_name: githome_frontend
     ports:
       - "3000:80"
-      - "3443:443"
     # volumes:
     #   - ./nginx_ssl:/etc/nginx/ssl:ro  <--- ВИДАЛЕНО
     networks:

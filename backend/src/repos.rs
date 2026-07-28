@@ -31,6 +31,17 @@ fn is_safe_ip(ip: IpAddr) -> bool {
             !ipv4.is_unspecified()
         },
         IpAddr::V6(ipv6) => {
+            if let Some(ipv4) = ipv6.to_ipv4() {
+                return is_safe_ip(IpAddr::V4(ipv4));
+            }
+            // fallback explicit check for mapped ipv4 just in case to_ipv4 doesn't catch it
+            let segs = ipv6.segments();
+            if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0xffff {
+                let bytes = ipv6.octets();
+                let ipv4 = std::net::Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+                return is_safe_ip(IpAddr::V4(ipv4));
+            }
+
             !ipv6.is_loopback() &&
             !ipv6.is_unspecified() &&
             !ipv6.is_multicast() &&

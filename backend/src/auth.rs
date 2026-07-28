@@ -14,8 +14,11 @@ use sqlx::Row;
 use sha2::{Sha256, Digest};
 use std::fmt::Write;
 
+static FAKE_SECRET_FALLBACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn generate_fake_fingerprint(username: &str) -> String {
-    let secret = std::env::var("SESSION_SECRET").unwrap_or_else(|_| "default_secret".to_string());
+    let fallback = FAKE_SECRET_FALLBACK.get_or_init(|| uuid::Uuid::new_v4().to_string());
+    let secret = std::env::var("SESSION_SECRET").unwrap_or_else(|_| fallback.clone());
     let mut hasher = Sha256::new();
     hasher.update(username.as_bytes());
     hasher.update(secret.as_bytes());
