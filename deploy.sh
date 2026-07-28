@@ -19,8 +19,16 @@ docker save docker.io/library/githome-frontend:latest | sudo ctr -n p2ser images
 
 # 4. Відправка маніфесту в кластер
 echo "📄 Відправляємо конфігурацію (API P2SER)..."
-# Викликаємо CLI команду вашого нового кластера з папки бекенду (щоб він знайшов config.yaml і токен)
-cd /home/kovach/DOC/IOT/P2SER/backend
-./build/p2ser-amd64 deploy -f /home/kovach/DOC/IOT/ГотовіГіт/GItHome/docker-compose.yml
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+P2SER_DIR="${P2SER_DIR:-$SCRIPT_DIR/../../P2SER/backend}"
+
+if [ ! -d "$P2SER_DIR" ]; then
+    echo "❌ Помилка: Не знайдено директорію P2SER ($P2SER_DIR). Встановіть змінну середовища P2SER_DIR."
+    exit 1
+fi
+
+cd "$P2SER_DIR"
+./build/p2ser-amd64 deploy -f "$SCRIPT_DIR/docker-compose.yml"
 
 echo "✅ Готово! Кластер прийняв конфігурацію і запустить контейнери."

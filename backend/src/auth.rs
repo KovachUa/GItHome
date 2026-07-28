@@ -11,6 +11,22 @@ use uuid::Uuid;
 use chrono::Utc;
 use tracing::{info, error};
 use sqlx::Row;
+use sha2::{Sha256, Digest};
+use std::fmt::Write;
+
+fn generate_fake_fingerprint(username: &str) -> String {
+    let secret = std::env::var("SESSION_SECRET").unwrap_or_else(|_| "default_secret".to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(username.as_bytes());
+    hasher.update(secret.as_bytes());
+    let result = hasher.finalize();
+    
+    let mut hex_str = String::with_capacity(40);
+    for byte in &result[..20] {
+        write!(&mut hex_str, "{:02X}", byte).unwrap();
+    }
+    hex_str
+}
 
 #[derive(Deserialize)]
 pub struct RegisterRequest {
@@ -167,13 +183,13 @@ pub async fn get_challenge(
     let row = match row {
         Some(r) => r,
         None => {
-            // Anti-enumeration: return fake challenge
+            // Anti-enumeration: return fake challenge with realistic deterministic fingerprint
             return Ok((
                 StatusCode::OK,
                 Json(ChallengeResponse {
                     challenge_id: Uuid::new_v4().to_string(),
                     challenge_text: format!("GItHome Challenge: {}", Uuid::new_v4()),
-                    gpg_fingerprint: "0000000000000000000000000000000000000000".to_string(),
+                    gpg_fingerprint: generate_fake_fingerprint(username),
                 }),
             ));
         }

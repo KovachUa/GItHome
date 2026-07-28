@@ -17,6 +17,52 @@ use axum::body::Bytes;
 use tokio::process::Command as TokioCommand;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
+use std::net::{IpAddr, ToSocketAddrs};
+use url::Url;
+
+fn is_safe_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ipv4) => {
+            !ipv4.is_private() && 
+            !ipv4.is_loopback() && 
+            !ipv4.is_link_local() &&
+            !ipv4.is_broadcast() &&
+            !ipv4.is_documentation() &&
+            !ipv4.is_unspecified()
+        },
+        IpAddr::V6(ipv6) => {
+            !ipv6.is_loopback() &&
+            !ipv6.is_unspecified() &&
+            !ipv6.is_multicast() &&
+            (ipv6.segments()[0] & 0xfe00) != 0xfc00 && // Unique Local Address
+            (ipv6.segments()[0] & 0xffc0) != 0xfe80    // Link-Local Unicast
+        }
+    }
+}
+
+fn validate_mirror_url(url_str: &str) -> Result<(), &'static str> {
+    let url = Url::parse(url_str).map_err(|_| "Invalid URL format")?;
+    
+    if url.scheme() != "http" && url.scheme() != "https" && url.scheme() != "git" {
+        return Err("Invalid scheme. Must be http, https, or git");
+    }
+
+    let host_str = url.host_str().ok_or("URL must have a host")?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    
+    // Resolve the host to IP addresses
+    let addrs = format!("{}:{}", host_str, port)
+        .to_socket_addrs()
+        .map_err(|_| "Failed to resolve host")?;
+
+    for addr in addrs {
+        if !is_safe_ip(addr.ip()) {
+            return Err("SSRF prevented: resolved to a forbidden internal/private IP address");
+        }
+    }
+    
+    Ok(())
+}
 
 #[derive(Deserialize)]
 pub struct CreateRepoRequest {
@@ -96,15 +142,10 @@ pub async fn create_repo(
 
     // 4. Initialize or Mirror
     if let Some(url) = &payload.mirror_url {
-        let lower_url = url.to_lowercase();
-        if !lower_url.starts_with("http://") && !lower_url.starts_with("https://") && !lower_url.starts_with("git://") {
-            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid mirror URL. Must start with http://, https://, or git://" }))));
+        if let Err(err_msg) = validate_mirror_url(url) {
+            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err_msg }))));
         }
 
-        if lower_url.contains("localhost") || lower_url.contains("127.0.0.1") || lower_url.contains("[::1]") 
-            || lower_url.contains("@") || lower_url.contains("10.") || lower_url.contains("192.168.") {
-            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "SSRF prevented: invalid internal URL" }))));
-        }
 
         let init_output = Command::new("git")
             .arg("clone")
@@ -316,7 +357,7 @@ pub async fn verify_repo_write_access(
     user_id: Uuid,
 ) -> Result<(String, String), (StatusCode, Json<serde_json::Value>)> {
     let row = sqlx::query(
-        "SELECT r.name, u.username as owner_username, r.owner_id 
+        "SELECT r.name, u.username as owner_username, r.owner_id, r.is_private 
          FROM repositories r 
          JOIN users u ON r.owner_id = u.id 
          WHERE r.id = $1 AND r.deleted_at IS NULL"
@@ -332,8 +373,14 @@ pub async fn verify_repo_write_access(
     };
 
     let owner_id: Uuid = row.get("owner_id");
+    let is_private: bool = row.get("is_private");
+    
     if owner_id != user_id {
-        return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Write access denied" }))));
+        if is_private {
+            return Err((StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Repository not found" }))));
+        } else {
+            return Err((StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Write access denied" }))));
+        }
     }
 
     Ok((row.get("owner_username"), row.get("name")))
@@ -625,16 +672,54 @@ pub async fn update_repo_file(
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid file path (path traversal prevented)" }))));
     }
 
-    // Write file
-    let file_path = Path::new(&tmp_dir).join(&payload.path);
-    if let Some(parent) = file_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        if let Ok(canonical_parent) = parent.canonicalize() {
-            if let Ok(canonical_tmp) = Path::new(&tmp_dir).canonicalize() {
-                if !canonical_parent.starts_with(&canonical_tmp) {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Symlink traversal detected" }))));
+    // Write file - Incrementally build and check path to prevent symlink bypass
+    let canonical_tmp = Path::new(&tmp_dir).canonicalize().map_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal error" })))
+    })?;
+    
+    let mut current_path = canonical_tmp.clone();
+    let path_to_create = Path::new(&payload.path);
+    
+    if let Some(parent) = path_to_create.parent() {
+        for component in parent.components() {
+            if let std::path::Component::Normal(c) = component {
+                current_path.push(c);
+                if current_path.exists() {
+                    current_path = current_path.canonicalize().map_err(|_| {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Invalid path component" })))
+                    })?;
+                    if !current_path.starts_with(&canonical_tmp) {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Symlink traversal detected" }))));
+                    }
+                } else {
+                    if let Err(_) = std::fs::create_dir(&current_path) {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Failed to create directory" }))));
+                    }
                 }
+            } else if component == std::path::Component::ParentDir {
+                current_path.pop();
+                if !current_path.starts_with(&canonical_tmp) {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Path traversal detected" }))));
+                }
+            } else if component != std::path::Component::CurDir {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Absolute paths not allowed" }))));
+            }
+        }
+    }
+    
+    let file_path = current_path.join(path_to_create.file_name().unwrap_or_default());
+    
+    if file_path.exists() {
+        if let Ok(canon) = file_path.canonicalize() {
+            if !canon.starts_with(&canonical_tmp) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Symlink traversal detected on file" }))));
             }
         }
     }
